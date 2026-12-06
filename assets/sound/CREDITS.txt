@@ -1,0 +1,28 @@
+Sound effects: "The Essential Retro Video Game Sound Effects Collection [512 sounds]"
+by Juhani Junkala, released under CC0 (public domain). Credit is not required but appreciated.
+Original file name for each sound is listed below.
+
+pellet.wav           General Sounds/Coins/sfx_coin_single3.wav
+power.wav            General Sounds/Positive Sounds/sfx_sounds_powerup2.wav
+eat-judge.wav        General Sounds/Positive Sounds/sfx_sounds_powerup10.wav
+caught.wav           Movement/Falling Sounds/sfx_sounds_falling3.wav
+win.wav              General Sounds/Fanfares/sfx_sounds_fanfare1.wav
+lose.wav             General Sounds/Negative Sounds/sfx_sounds_negative1.wav
+start.wav            General Sounds/Fanfares/sfx_sounds_fanfare3.wav
+menu-select.wav      General Sounds/Menu Sounds/sfx_menu_select1.wav
+judge-release.wav    General Sounds/Weird Sounds/sfx_sound_refereewhistle.wav
+ship-it-ending.wav   General Sounds/Alarms/Alarms/sfx_alarm_loop5.wav (loops seamlessly)
+ability-hype.wav     General Sounds/Positive Sounds/sfx_sounds_powerup16.wav   (Johnny)
+ability-rip.wav      Weapons/Melee/sfx_wpn_dagger.wav                          (Euan)
+ability-huddle.wav   General Sounds/Weird Sounds/sfx_sound_nagger1.wav         (Kai)
+ability-lockin.wav   General Sounds/Pause Sounds/sfx_sounds_pause1_in.wav      (Seba)
+countdown.wav        General Sounds/Simple Bleeps/sfx_sounds_Blip7.wav
+go.wav               General Sounds/Fanfares/sfx_sounds_fanfare2.wav
+whoosh.wav           Movement/Portals and Transitions/sfx_movement_portal5.wav
+throw.wav            Weapons/Melee/sfx_wpn_sword2.wav
+stun.wav             General Sounds/Impacts/sfx_sounds_impact3.wav
+duck-pickup.wav      General Sounds/Coins/sfx_coin_double7.wav
+duck-spawn.wav       General Sounds/Positive Sounds/sfx_sounds_powerup15.wav
+pause.wav            General Sounds/Pause Sounds/sfx_sounds_pause1_in.wav
+
+The background music is not a sound file: it is generated in the browser (js/music.js, Web Audio API).

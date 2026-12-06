@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Judgement Day</title>
+<link rel="icon" href="data:,">
+<style>
+  @font-face {
+    font-family: "Press Start 2P";
+    src: url("assets/fonts/press-start-2p-latin-400-normal.woff2") format("woff2");
+    font-weight: 400; font-style: normal; font-display: block;
+  }
+  :root { --bg: #14121f; --ink: #eef0ff; --muted: #8c92c4; --accent: #3ee6c1; --wall: #54479a; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; overflow: hidden; background: var(--bg); color: var(--ink); cursor: pointer; }
+  body { font-family: "Press Start 2P", monospace; font-size: 8px; line-height: 8px; }
+
+  /* Everything inside #screen is laid out in a 480x270 logical grid and scaled by a whole number (see script). */
+  #screen {
+    position: absolute; left: 0; top: 0; width: 480px; height: 270px;
+    transform-origin: 0 0;
+  }
+  #decor { position: absolute; image-rendering: pixelated; }
+  #content {
+    position: absolute; inset: 0; padding: 14px 16px 0;
+    display: flex; flex-direction: column; align-items: center;
+  }
+
+  h1 {
+    margin: 0; font-size: 32px; line-height: 32px; font-weight: 400; letter-spacing: 0; white-space: nowrap;
+    color: var(--accent);
+    text-shadow: 2px 2px 0 var(--wall), 4px 4px 0 #000;
+    animation: cycle 2.4s steps(1) infinite;
+  }
+  @keyframes cycle {
+    0%   { color: #3ee6c1; } 25% { color: #8ff5de; }
+    50%  { color: #ff9f43; } 75% { color: #ff5d73; }
+  }
+  .panel { background: rgba(20, 18, 31, .85); box-shadow: inset 1px 1px 0 rgba(133, 118, 216, .55), inset -1px -1px 0 rgba(0, 0, 0, .6); }
+  #titlebox { padding: 6px 12px; display: flex; flex-direction: column; align-items: center; }
+  #lineup-wrap { padding: 6px 0 6px; }
+  .tagline { margin: 10px 0 0; color: var(--ink); }
+  .tagline b { font-weight: 400; color: #ff9f43; }
+
+  #main { margin-top: 10px; width: 100%; display: flex; justify-content: center; align-items: flex-start; }
+  #lineup-wrap { width: 352px; }
+  .dense #lineup-wrap { padding-bottom: 4px; }
+  .label { text-align: center; color: var(--muted); margin-bottom: 8px; }
+  .label::before, .label::after { content: ""; display: inline-block; width: 16px; height: 2px; background: var(--wall); vertical-align: middle; margin: 0 8px; }
+  #lineup { display: grid; justify-content: center; row-gap: 10px; }
+  .judge { display: flex; flex-direction: column; align-items: center; text-align: center; min-width: 0; }
+  .judge canvas { display: block; image-rendering: pixelated; }
+  .jname  { margin-top: 6px; color: var(--ink); }
+  .jtitle { margin-top: 5px; color: var(--muted); line-height: 10px; padding: 0 2px; overflow-wrap: anywhere; }
+
+  .dense { margin-top: 8px !important; }
+  .dense #lineup { row-gap: 8px; }
+  .dense .jname { margin-top: 4px; }
+  .dense .jtitle { margin-top: 3px; white-space: nowrap; }
+
+  #prompt, #startwrap { visibility: hidden; }
+  #startwrap { position: absolute; left: 0; right: 0; text-align: center; animation: blink 1s steps(1) infinite; }
+  #startbtn { position: absolute; display: block; cursor: pointer; }
+  #startbtn img { display: block; image-rendering: pixelated; }
+  #startcap { display: none; position: absolute; left: 0; right: 0; text-align: center; color: #fff; text-shadow: 1px 1px 0 #000; }
+  #prompt { position: absolute; left: 0; right: 0; bottom: 20px; text-align: center; color: #fff; text-shadow: 2px 2px 0 #000; animation: blink 1s steps(1) infinite; }
+  @keyframes blink { 0% { opacity: 1; } 55% { opacity: 0; } }
+
+  #crt {
+    position: fixed; inset: 0; pointer-events: none;
+    background:
+      radial-gradient(ellipse at center, rgba(0,0,0,0) 62%, rgba(0,0,0,.38) 100%),
+      repeating-linear-gradient(to bottom, rgba(0,0,0,.14) 0, rgba(0,0,0,.14) 1px, rgba(0,0,0,0) 1px, rgba(0,0,0,0) 3px);
+  }
+</style>
+</head>
+<body>
+  <div id="screen">
+    <canvas id="decor"></canvas>
+    <div id="content">
+      <div id="titlebox" class="panel">
+        <h1>JUDGEMENT DAY</h1>
+        <p class="tagline">You vs. the judges</p>
+      </div>
+      <div id="main">
+        <div id="lineup-wrap" class="panel">
+          <div class="label">MEET THE JUDGES</div>
+          <div id="lineup"></div>
+        </div>
+      </div>
+    </div>
+    <div id="prompt">PRESS ENTER TO START</div>
+    <div id="startwrap"><a id="startbtn" href="game.html" aria-label="Start"></a></div>
+    <div id="startcap">PRESS ENTER</div>
+  </div>
+  <div id="crt"></div>
+
+  <script src="js/judges.js"></script>
+  <script src="js/pixel.js"></script>
+  <script src="js/music.js"></script>
+  <script>
+  (() => {
+    'use strict';
+    const LW = 480, LH = 270;
+    const screenEl = document.getElementById('screen');
+    const decor = document.getElementById('decor');
+
+    // ---- lineup: one framed, pixelated portrait per judge ----
+    const judges = window.JUDGES || [];
+    const n = judges.length;
+    const dense = n > 4;                                        // 5-6 judges: two rows of three
+    const cols = dense ? 3 : Math.max(1, n);
+    if (dense) document.getElementById('main').classList.add('dense');
+    // Portrait canvas: 64x64 picture plus a 4px frame = 72x72. Pixelated photos / generated faces are made at
+    // 32x32 and drawn at exactly 2x; hand-drawn judges/<id>-64.png are drawn 1:1.
+    // Shown at 1:1 for up to 4 judges and at exactly 1:2 for 5 or 6 (still an exact whole-number ratio).
+    const k = n <= 4 ? 1 : 0.5;
+    const FRAME = 4, SPRITE = 64, BOX = SPRITE + FRAME * 2;
+    const lineup = document.getElementById('lineup');
+    lineup.style.gridTemplateColumns = `repeat(${cols}, ${Math.floor(352 / cols)}px)`;
+
+    for (const j of judges) {
+      const cell = document.createElement('div');
+      cell.className = 'judge';
+      const cv = document.createElement('canvas');
+      cv.className = 'portrait';
+      cv.width = cv.height = BOX;
+      cv.style.width = cv.style.height = (BOX * k) + 'px';
+      const g = cv.getContext('2d');
+      g.imageSmoothingEnabled = false;
+      const paint = sprite => {
+        g.clearRect(0, 0, BOX, BOX);
+        Pixel.frame(g, 0, 0, BOX, BOX, j.color, FRAME, '#14121f');
+        g.drawImage(sprite, FRAME, FRAME, SPRITE, SPRITE);
+        // notch the corners of the picture to match the frame
+        g.clearRect(FRAME, FRAME, 2, 2); g.clearRect(BOX - FRAME - 2, FRAME, 2, 2);
+        g.clearRect(FRAME, BOX - FRAME - 2, 2, 2); g.clearRect(BOX - FRAME - 2, BOX - FRAME - 2, 2, 2);
+      };
+      paint(Pixel.placeholder(j, SPRITE / 2));
+      Pixel.loadFace(j, 64, 32).then(paint);                    // judges/<id>-64.png, else photo, else generated
+      const name = document.createElement('div'); name.className = 'jname'; name.textContent = j.name;
+      name.style.color = j.color;
+      const title = document.createElement('div'); title.className = 'jtitle'; title.textContent = j.title || '';
+      cell.append(cv, name, title);
+      lineup.appendChild(cell);
+    }
+
+    let art = {};
+    // ---- whole-number scaling, centred; wall border fills the whole window ----
+    function layout() {
+      const dpr = window.devicePixelRatio || 1;
+      const vw = window.innerWidth, vh = window.innerHeight;
+      const s = Pixel.integerScale(vw, vh, LW, LH, dpr);          // CSS px per logical pixel
+      const left = Math.floor((vw * dpr - LW * s * dpr) / 2) / dpr;
+      const top = Math.floor((vh * dpr - LH * s * dpr) / 2) / dpr;
+      screenEl.style.transform = `scale(${s})`;
+      screenEl.style.left = left + 'px';
+      screenEl.style.top = top + 'px';
+
+      // decorative maze-wall border drawn in logical pixels, extended past the stage to the window edges
+      const mx = Math.ceil(left / s), my = Math.ceil(top / s);
+      const dw = LW + mx * 2, dh = LH + my * 2, B = 8;
+      decor.width = dw; decor.height = dh;
+      decor.style.left = (-mx) + 'px'; decor.style.top = (-my) + 'px';
+      decor.style.width = dw + 'px'; decor.style.height = dh + 'px';
+      const g = decor.getContext('2d');
+      g.imageSmoothingEnabled = false;
+      if (art.background) {                                      // tiled texture inside the wall border, 1 image px = 1 logical px
+        const bw = art.background.naturalWidth, bh = art.background.naturalHeight;
+        for (let y = B; y < dh - B; y += bh) for (let x = B; x < dw - B; x += bw) {
+          g.drawImage(art.background, 0, 0, Math.min(bw, dw - B - x), Math.min(bh, dh - B - y), x, y, Math.min(bw, dw - B - x), Math.min(bh, dh - B - y));
+        }
+      }
+      for (let y = 0; y < dh; y += B) for (let x = 0; x < dw; x += B) {
+        if (x >= B && x < dw - B && y >= B && y < dh - B) continue;
+        Pixel.bevel(g, x, y, B, B, '#54479a', '#8576d8', '#352c68');
+      }
+      // a little pellet trail just inside the bottom wall
+      g.fillStyle = '#f4f1de';
+      for (let x = B * 2 + mx % 2; x < dw - B * 2; x += 12) g.fillRect(x, dh - B - 5, 2, 2);
+    }
+    // Hand-drawn logo replaces the text title when logo.png exists.
+    Pixel.loadAssets().then(a => {
+      if (!a.logo) return;
+      const img = document.createElement('img');
+      img.id = 'logo'; img.alt = 'JUDGEMENT DAY'; img.src = a.logo.src;
+      img.style.cssText = `display:block;image-rendering:pixelated;width:${a.logo.naturalWidth}px;height:${a.logo.naturalHeight}px`;
+      const h1 = document.querySelector('h1');
+      h1.style.display = 'none';
+      // a taller logo than the 32px text title: take the difference out of the gap below so nothing is pushed down
+      const extra = a.logo.naturalHeight - 32;
+      if (extra > 0 && !document.getElementById('main').classList.contains('dense')) document.getElementById('main').style.marginTop = Math.max(8, 26 - extra) + 'px';
+      h1.parentNode.insertBefore(img, h1);
+    });
+    // Start button: start.png drawn 1:1 in logical pixels, else the text prompt. Caption only if it fits.
+    function placeStart() {
+      const prompt = document.getElementById('prompt'), wrap = document.getElementById('startwrap');
+      const cap = document.getElementById('startcap'), btn = document.getElementById('startbtn');
+      if (!art.start) { prompt.style.visibility = 'visible'; cap.style.display = 'none'; return; }
+      if (!btn.firstChild) {
+        const im = document.createElement('img');
+        im.src = art.start.src; im.alt = 'START';
+        im.width = art.start.naturalWidth; im.height = art.start.naturalHeight;
+        btn.appendChild(im);
+      }
+      const bw = art.start.naturalWidth, bh = art.start.naturalHeight;
+      const sr = screenEl.getBoundingClientRect(), k = sr.width / LW;
+      const lineupBottom = (document.getElementById('lineup-wrap').getBoundingClientRect().bottom - sr.top) / k;
+      const withCap = lineupBottom + 4 + bh + 3 + 8 <= 256;
+      const top = withCap ? 256 - 8 - 3 - bh : 256 - bh;
+      wrap.style.top = '0px'; wrap.style.height = '0px';
+      btn.style.left = Math.floor((LW - bw) / 2) + 'px'; btn.style.top = top + 'px';
+      btn.style.width = bw + 'px'; btn.style.height = bh + 'px';
+      cap.style.top = (top + bh + 3) + 'px'; cap.style.display = withCap ? 'block' : 'none';
+      prompt.style.display = 'none'; wrap.style.visibility = 'visible';
+    }
+    Pixel.loadAssets().then(a => {
+      art = a;
+      layout();
+      Pixel.fontReady().then(placeStart);
+      placeStart();
+    });
+    window.addEventListener('resize', layout);
+    layout();
+    Pixel.fontReady();
+
+    let going = false;
+    const go = () => {
+      if (going) return;
+      going = true;
+      try {
+        if (localStorage.getItem('jd-mute') !== '1') {
+          const a = new Audio('assets/sound/menu-select.wav');
+          const pr = a.play(); if (pr && pr.catch) pr.catch(() => {});
+        }
+      } catch (e) { /* sound is optional */ }
+      setTimeout(() => { window.location.href = 'game.html'; }, 250);
+    };
+    // The home-screen tune starts on the first key or click (browsers block audio before that).
+    const startMusic = () => { if (!going) Music.start('home'); };
+    window.addEventListener('keydown', e => {
+      if (e.key === 'm' || e.key === 'M') {
+        let m = false;
+        try { m = localStorage.getItem('jd-mute') !== '1'; localStorage.setItem('jd-mute', m ? '1' : '0'); } catch (err) { /* ignore */ }
+        Music.setMuted(m);
+        return;
+      }
+      startMusic();
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(); }
+    });
+    window.addEventListener('pointerdown', () => { startMusic(); go(); });
+  })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,1396 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Judgement Day</title>
+<link rel="icon" href="data:,">
+<style>
+  @font-face {
+    font-family: "Press Start 2P";
+    src: url("assets/fonts/press-start-2p-latin-400-normal.woff2") format("woff2");
+    font-weight: 400; font-style: normal; font-display: block;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; overflow: hidden; background: #000; }
+  html { background: #000; }
+  body { display: flex; align-items: center; justify-content: center; font-family: "Press Start 2P", monospace; }
+  #stage { position: relative; background: #14121f; }
+  canvas#game {
+    display: block; width: 100%; height: 100%;
+    image-rendering: pixelated; image-rendering: crisp-edges; image-rendering: pixelated;
+  }
+  /* CRT feel: faint scanlines and a soft vignette, kept light so faces stay readable. */
+  #crt {
+    position: absolute; inset: 0; pointer-events: none;
+    background:
+      radial-gradient(ellipse at center, rgba(0,0,0,0) 62%, rgba(0,0,0,.38) 100%),
+      repeating-linear-gradient(to bottom, rgba(0,0,0,.14) 0, rgba(0,0,0,.14) 1px, rgba(0,0,0,0) 1px, rgba(0,0,0,0) 3px);
+  }
+</style>
+</head>
+<body>
+  <div id="stage">
+    <canvas id="game" width="496" height="320"></canvas>
+    <div id="crt"></div>
+  </div>
+  <script src="js/judges.js"></script>
+  <script src="js/pixel.js"></script>
+  <script src="js/music.js"></script>
+<script>
+(() => {
+  'use strict';
+
+  // ───────────────────────── Config ─────────────────────────
+  // '#' wall   '.' pellet   'o' power pellet ("Ship It")   ' ' empty floor
+  const MAP = [
+    '###############################',
+    '#...........#.....#...........#',
+    '#.#.#######.#.#.#.#.#######.#.#',
+    '#.#.#.....#...#.#...#.....#.#.#',
+    '#.#.#.###.#.###.###.#.###.#.#.#',
+    '#.#.#...#o..#.....#..o#...#.#.#',
+    '#.#.###.#.###.#.#.###.#.###.#.#',
+    '#...#...#.#...#.#...#.#...#...#',
+    '#####.###.#.###.###.#.###.#####',
+    '#.....#...#.#     #.#...#.....#',
+    '#.#####.###.#######.###.#####.#',
+    '#.#.....#.............#.....#.#',
+    '#.#.#####.###.###.###.#####.#.#',
+    '#.#.#...#o..#.. ..#..o#...#.#.#',
+    '#.#.#.#.#.#.#######.#.#.#.#.#.#',
+    '#.#...#.#.#.........#.#.#...#.#',
+    '#.#####.#.#.#######.#.#.#####.#',
+    '#.........#.........#.........#',
+    '###############################',
+  ];
+  const COLS = MAP[0].length, ROWS = MAP.length;
+
+  const PLAYER_START = { c: 15, r: 13 };
+  // The judges' pen is the 5-tile row (13..17, 9) in the centre; its only opening is the tile above (15, 8).
+  // One home tile per judge (index order); the tile under the opening stays free.
+  const JUDGE_HOMES  = [{ c: 14, r: 9 }, { c: 16, r: 9 }, { c: 13, r: 9 }, { c: 17, r: 9 }, { c: 15, r: 9 }];
+  const PEN_ROW = 9, PEN_C0 = 13, PEN_C1 = 17;
+  const inPen = (c, r) => r === PEN_ROW && c >= PEN_C0 && c <= PEN_C1;
+  const CORNERS = [{ c: 1, r: 1 }, { c: COLS - 2, r: 1 }, { c: 1, r: ROWS - 2 }, { c: COLS - 2, r: ROWS - 2 }];
+
+  const START_LIVES  = 3;
+  // A judge is held at home while the player is within HOLD_DIST maze steps of it.
+  // After HOLD_CAP seconds of holding, the distance drops to HOLD_DIST_CAPPED so it cannot be abused.
+  const HOLD_DIST = 5, HOLD_DIST_CAPPED = 2, HOLD_CAP = 4;
+
+  // Tunable at runtime through Game.config (read live every frame).
+  const config = {
+    playerSpeed: 7,           // tiles per second
+    judgeSpeedScale: 1,       // multiplies every judge's speed
+    shipItTime: 6,            // seconds judges stay scared after a power pellet
+    respawnTime: 3,           // seconds before an eaten judge comes back
+  };
+
+  // Timings in seconds.
+  const CD_STEP = 0.6;                          // each of 3, 2, 1, GO
+  const INTRO_STEP = 0.9;                       // one judge slides in per step
+  const SHAKE_TIME = 0.3, SHAKE_PX = 3;
+  const POPUP_TIME = 0.8;
+  // Rubber ducks: pickups the player can throw to stun a judge.
+  const DUCK = { spawn: [15, 20], life: 10, blink: 2, maxOnBoard: 2, maxHeld: 3, minDist: 6, speed: 21, stun: 3, bonus: 50 };
+
+
+  // Every entry of js/judges.js plays (one pen home each). Personality abilities are a later step.
+  const JUDGES = (window.JUDGES && window.JUDGES.length ? window.JUDGES : [
+    { name: 'Judge 1', title: '', photo: null, color: '#ff5d73', speed: 0.80, releaseAfter: 2, wobble: 0.12 },
+  ]).slice(0, JUDGE_HOMES.length);
+
+  // ───────────────────────── Sound ─────────────────────────
+  // Preloaded <audio> elements, played by cloning so overlaps work. Every failure is ignored.
+  const Snd = (() => {
+    const NAMES = ['pellet', 'power', 'ship-it-ending', 'eat-judge', 'judge-release', 'caught', 'win', 'lose', 'start',
+      'menu-select', 'ability-hype', 'ability-rip', 'ability-huddle', 'ability-lockin',
+      'countdown', 'go', 'whoosh', 'throw', 'stun', 'duck-pickup', 'duck-spawn', 'pause'];
+    const base = {}, loops = {};
+    let muted = false;
+    try { muted = localStorage.getItem('jd-mute') === '1'; } catch (e) { /* ignore */ }
+    for (const n of NAMES) {
+      try { const a = new Audio('assets/sound/' + n + '.wav'); a.preload = 'auto'; base[n] = a; } catch (e) { /* ignore */ }
+    }
+    function play(n, vol) {
+      if (muted || !base[n]) return;
+      try {
+        const a = base[n].cloneNode();
+        a.volume = vol == null ? 1 : vol;
+        const pr = a.play(); if (pr && pr.catch) pr.catch(() => {});
+      } catch (e) { /* ignore */ }
+    }
+    function loop(n, vol) {
+      if (muted || loops[n] || !base[n]) return;
+      try {
+        const a = base[n].cloneNode();
+        a.loop = true; a.volume = vol == null ? 1 : vol;
+        loops[n] = a;
+        const pr = a.play(); if (pr && pr.catch) pr.catch(() => {});
+      } catch (e) { /* ignore */ }
+    }
+    function stop(n) {
+      const a = loops[n]; if (!a) return;
+      delete loops[n];
+      try { a.pause(); } catch (e) { /* ignore */ }
+    }
+    function toggle() {
+      muted = !muted;
+      if (window.Music) Music.setMuted(muted);
+      if (muted) for (const n of Object.keys(loops)) stop(n);
+      try { localStorage.setItem('jd-mute', muted ? '1' : '0'); } catch (e) { /* ignore */ }
+    }
+    return { play, loop, stop, toggle, get muted() { return muted; } };
+  })();
+
+  // Judge abilities (see js/judges.js): timings in seconds.
+  const AB = { first: [6, 9], every: [10, 14], hype: 3, rip: 3, huddle: 4, lockin: 1, hypeMul: 1.5, ripMinDist: 4, lockinNear: 3, bubble: 1.5 };
+  const rand = ([a, b]) => a + Math.random() * (b - a);
+
+  // ───────────────────────── Helpers ─────────────────────────
+  const DIRS = {
+    up:    { x: 0, y: -1, name: 'up' },
+    down:  { x: 0, y: 1,  name: 'down' },
+    left:  { x: -1, y: 0, name: 'left' },
+    right: { x: 1, y: 0,  name: 'right' },
+  };
+  const ALL_DIRS = [DIRS.up, DIRS.left, DIRS.down, DIRS.right];
+  const OPP = { up: DIRS.down, down: DIRS.up, left: DIRS.right, right: DIRS.left };
+  const opp = d => OPP[d.name];
+
+  const passable = (c, r) => r >= 0 && r < ROWS && c >= 0 && c < COLS && MAP[r][c] !== '#';
+
+  // A "mover" sits on tile (c, r) and is `t` (0..1) of the way to the next tile along `dir`.
+  const makeMover = (c, r, speed) => ({ c, r, t: 0, dir: null, speed });
+  const posOf = e => e.free ? { x: e.free.x, y: e.free.y } : ({
+    x: e.c + (e.dir ? e.dir.x * e.t : 0),
+    y: e.r + (e.dir ? e.dir.y * e.t : 0),
+  });
+
+  function reverse(e) {
+    if (!e.dir) return;
+    if (e.t > 0) { e.c += e.dir.x; e.r += e.dir.y; e.t = 1 - e.t; }
+    e.dir = opp(e.dir);
+  }
+
+  // Move along the grid. `choose` is asked for a direction at every tile centre.
+  function advance(e, dt, choose, onArrive) {
+    let move = e.speed * dt;
+    for (let guard = 0; move > 1e-9 && guard < 8; guard++) {
+      if (e.t === 0) {
+        e.dir = choose(e);
+        if (!e.dir) return;
+      }
+      const remain = 1 - e.t;
+      if (move < remain) { e.t += move; return; }
+      move -= remain;
+      e.c += e.dir.x; e.r += e.dir.y; e.t = 0;
+      if (onArrive) onArrive(e);
+    }
+  }
+
+  // ───────────────────────── State ─────────────────────────
+  let pellets, pelletsTotal, pelletsLeft;
+  let score, lives, state, stateTimer, lastCaughtBy, armed = false;
+  let paused = false, gotInput = false;
+  let cdT = 0, cdIdx = -1, goT = 0;               // countdown clock, last beeped step, "GO!" display time
+  let introT = 0, introWhoosh = 0;                // intro clock, judges announced so far
+  let shakeT = 0, combo = null;                   // screen shake time left, { n, t } combo banner
+  let popups = [], sparkles = [];                 // floating score text, coin sparkles
+  let duckItems = [], duckThrown = [], duckHeld = 0, duckSpawnT = 0;
+  const changeListeners = [];
+  let player, judges, scaredTimer, eatStreak;
+  // Shortest-path maps, one per target tile ("c,r"), shared by every judge that aims at the same tile.
+  const pathMaps = new Map();
+  let distMap;                                  // map to the player's current tile
+
+  function newGame() {
+    pellets = MAP.map(row => [...row].map(ch => (ch === '.' ? 1 : ch === 'o' ? 2 : 0)));
+    pellets[PLAYER_START.r][PLAYER_START.c] = 0;
+    pelletsTotal = pelletsLeft = pellets.flat().filter(Boolean).length;
+    score = 0;
+    lives = START_LIVES;
+    lastCaughtBy = null;
+    paused = false;
+    popups = []; sparkles = []; combo = null; shakeT = 0; goT = 0;
+    duckHeld = 0;
+    resetRound();
+    if (gotInput) Music.start('game');
+    setState('intro');
+  }
+
+  function resetRound() {
+    player = makeMover(PLAYER_START.c, PLAYER_START.r, config.playerSpeed);
+    player.want = null;
+    player.face = DIRS.up;
+    judges = JUDGES.map((cfg, i) => ({
+      ...makeMover(JUDGE_HOMES[i].c, JUDGE_HOMES[i].r, config.playerSpeed * config.judgeSpeedScale * cfg.speed),
+      cfg, id: i, home: JUDGE_HOMES[i],
+      target: null,                 // tile this judge is currently heading for (set whenever it reaches a tile)
+      state: 'waiting',           // waiting → active → (eaten → active)
+      timer: cfg.releaseAfter,
+      held: 0,                    // seconds held past its timer by the release check
+      scared: false,
+      cd: 0,                      // seconds until the next ability (set on release)
+      ab: null,                   // active ability { name, t }
+      bubble: null,               // speech bubble { text, t }
+      free: null,                 // free-floating position while ripping
+      stun: 0,                    // seconds left stunned by a duck
+    }));
+    duckItems = []; duckThrown = [];
+    duckSpawnT = rand(DUCK.spawn);
+    scaredTimer = 0;
+    eatStreak = 0;
+    pathMaps.clear(); distMap = null;
+    armed = false;                // waiting judges stay put until the countdown ends
+  }
+
+  function setState(next) {
+    state = next;
+    if (next !== 'playing') { Snd.stop('ship-it-ending'); Music.duck(false); }
+    if (next === 'intro') { introT = 0; introWhoosh = 0; }
+    else if (next === 'countdown') { cdT = 0; cdIdx = -1; }
+    else if (next === 'caught') { Snd.play('caught'); stateTimer = 1.2; shakeT = SHAKE_TIME; }
+    else if (next === 'won') { Snd.play('win'); Music.stop(); }
+    else if (next === 'lost') { Snd.play('lose'); Music.stop(); }
+    syncUI();
+  }
+
+  // ───────────────────────── Input ─────────────────────────
+  // The single entry point for steering; the keyboard calls it.
+  function setDirection(name) {
+    const d = DIRS[name];
+    if (!d || paused) return;
+    if (state === 'countdown') { player.want = d; player.face = d; return; }   // steer ahead of GO
+    if (state !== 'playing') return;
+    armed = true;
+    player.want = d;
+    if (player.dir && d === opp(player.dir) && !playerFrozen()) reverse(player);   // instant U-turn
+  }
+
+  function endIntro() {
+    if (state !== 'intro') return;
+    Snd.play('menu-select');
+    setState('countdown');
+  }
+
+  // Skip the intro and the countdown (used by tests and tooling).
+  function start() {
+    if (state === 'intro') endIntro();
+    if (state === 'countdown') cdT = 3 * CD_STEP;
+  }
+
+  function restart() { newGame(); }
+
+  // Enter or a click/tap: skip the intro, or restart from won/lost.
+  function primaryAction() {
+    if (state === 'intro') endIntro();
+    else if (state === 'won' || state === 'lost') restart();
+  }
+
+  function togglePause() {
+    if (paused) { paused = false; Music.resume(); Snd.play('pause'); return; }
+    if (state !== 'playing' && state !== 'countdown') return;
+    paused = true;
+    Snd.stop('ship-it-ending');
+    Snd.play('pause');
+    Music.pause();
+  }
+
+  function throwDuck() {
+    if (state !== 'playing' || paused || duckHeld <= 0) return;
+    duckHeld--;
+    const p = posOf(player);
+    duckThrown.push({ x: p.x, y: p.y, d: player.dir || player.face || DIRS.up, age: 0 });
+    Snd.play('throw');
+    syncUI();
+  }
+
+  const KEYS = {
+    ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right',
+    w: 'up', s: 'down', a: 'left', d: 'right',
+    W: 'up', S: 'down', A: 'left', D: 'right',
+  };
+  // Browsers only allow audio after a user gesture, so the music starts on the first key or click.
+  function firstInput() {
+    if (gotInput) return;
+    gotInput = true;
+    if (state !== 'won' && state !== 'lost') Music.start('game');
+  }
+  window.addEventListener('keydown', e => {
+    firstInput();
+    if (e.key === 'Escape') { e.preventDefault(); window.location.href = 'index.html'; return; }
+    if (KEYS[e.key]) { e.preventDefault(); setDirection(KEYS[e.key]); return; }
+    if (e.key === 'm' || e.key === 'M') { Snd.toggle(); return; }
+    if (e.key === 'p' || e.key === 'P') { togglePause(); return; }
+    if (e.key === 'Enter') { e.preventDefault(); primaryAction(); return; }
+    if (e.key === ' ') {
+      e.preventDefault();
+      if (state === 'intro') endIntro(); else throwDuck();
+    }
+  });
+  window.addEventListener('pointerdown', () => {
+    window.focus();
+    firstInput();
+    primaryAction();
+  });
+
+  // ───────────────────────── Rules ─────────────────────────
+  function choosePlayerDir(p) {
+    if (p.want && passable(p.c + p.want.x, p.r + p.want.y)) return p.want;
+    if (p.dir && passable(p.c + p.dir.x, p.r + p.dir.y)) return p.dir;
+    return null;
+  }
+
+  function onPlayerArrive(p) {
+    const kind = pellets[p.r][p.c];
+    if (!kind) return;
+    pellets[p.r][p.c] = 0;
+    pelletsLeft--;
+    if (kind === 1) {
+      score += 10;
+      Snd.play('pellet', 0.25);
+      sparkles.push({ x: p.c * TILE + 8, y: OY + p.r * TILE + 8, t: 0.16 });
+    } else {
+      score += 50;
+      Snd.play('power');
+      if (config.shipItTime > 0) {
+        scaredTimer = config.shipItTime;
+        eatStreak = 0;
+        for (const j of judges) if (j.state === 'active') { j.scared = true; reverse(j); }
+      }
+    }
+    if (pelletsLeft === 0) {
+      scaredTimer = 0;
+      for (const j of judges) j.scared = false;
+      setState('won');
+    } else syncUI();
+  }
+
+  // Shortest-path distance (in steps) from every tile to (tc, tr), by breadth-first search.
+  // Cached per target tile, so it is only recomputed when a judge picks a target tile nobody used yet.
+  function pathMapTo(tc, tr) {
+    const key = tc + ',' + tr;
+    let m = pathMaps.get(key);
+    if (m) return m;
+    if (pathMaps.size >= 48) pathMaps.delete(pathMaps.keys().next().value);   // keep the cache small
+    m = MAP.map(row => new Array(row.length).fill(Infinity));
+    m[tr][tc] = 0;
+    const queue = [[tc, tr]];
+    for (let i = 0; i < queue.length; i++) {
+      const [c, r] = queue[i];
+      for (const d of ALL_DIRS) {
+        const nc = c + d.x, nr = r + d.y;
+        if (passable(nc, nr) && m[nr][nc] === Infinity) { m[nr][nc] = m[r][c] + 1; queue.push([nc, nr]); }
+      }
+    }
+    pathMaps.set(key, m);
+    return m;
+  }
+
+  const playerTile = () => { const p = posOf(player); return { c: Math.round(p.x), r: Math.round(p.y) }; };
+
+  function refreshDistMap() {
+    const t = playerTile();
+    distMap = pathMapTo(t.c, t.r);
+  }
+
+  // Open (non-wall, non-pen) tile nearest to the point (x, y); ties go to the first in reading order.
+  function nearestOpen(x, y) {
+    let best = null, bd = Infinity;
+    for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+      if (!passable(c, r) || inPen(c, r)) continue;
+      const d = (c - x) * (c - x) + (r - y) * (r - y);
+      if (d < bd - 1e-9) { bd = d; best = { c, r }; }
+    }
+    return best;
+  }
+
+  // Each judge hunts a different tile so they spread out instead of queueing behind each other.
+  //   0 the player's tile
+  //   1 four tiles ahead of the player (nearest open tile)
+  //   2 the point Johnny -> player doubled, i.e. Johnny's position reflected through the player
+  //   3 the player's tile when more than 8 steps away, otherwise the corner farthest from the player
+  function chaseTarget(j) {
+    const pt = playerTile();
+    if (!distMap) refreshDistMap();
+    switch (j.id) {
+      case 1: {
+        const d = player.dir || player.face || DIRS.up;
+        return nearestOpen(pt.c + d.x * 4, pt.r + d.y * 4);
+      }
+      case 2: {
+        const jo = judges[0];
+        const from = jo.state === 'active' ? { c: Math.round(posOf(jo).x), r: Math.round(posOf(jo).y) } : jo.home;
+        return nearestOpen(2 * pt.c - from.c, 2 * pt.r - from.r);
+      }
+      case 3: {
+        if (distMap[j.r][j.c] > 8) return pt;
+        let best = CORNERS[0];
+        for (const k of CORNERS) if (distMap[k.r][k.c] > distMap[best.r][best.c]) best = k;
+        return best;
+      }
+      default: return pt;
+    }
+  }
+
+  function chooseJudgeDir(j) {
+    let opts = ALL_DIRS.filter(d => passable(j.c + d.x, j.r + d.y) && !(j.dir && d === opp(j.dir)));
+    if (!opts.length) return j.dir ? opp(j.dir) : null;       // dead end: turn back
+    if (opts.length === 1) return opts[0];
+    const random = () => opts[Math.floor(Math.random() * opts.length)];
+    if (j.scared) {
+      // Run away from the player, but not perfectly.
+      const away = d => distMap[j.r + d.y][j.c + d.x];
+      if (Math.random() < 0.3) return random();
+      return opts.reduce((best, d) => (away(d) > away(best) ? d : best));
+    }
+    const huddled = huddleActive();
+    j.target = huddled ? playerTile() : chaseTarget(j);
+    const toTarget = pathMapTo(j.target.c, j.target.r);
+    const dist = d => toTarget[j.r + d.y][j.c + d.x];
+    if (!huddled && Math.random() < j.cfg.wobble) return random();
+    return opts.reduce((best, d) => (dist(d) < dist(best) ? d : best));
+  }
+
+  // ── Abilities ──
+  const huddleActive = () => judges.some(j => j.ab && j.ab.name === 'huddle');
+  const playerFrozen = () => judges.some(j => j.ab && j.ab.name === 'lockin');
+  const ready = j => j.state === 'active' && !j.scared && !(j.stun > 0);
+  const distToPlayer = j => { const a = posOf(j), b = posOf(player); return Math.hypot(a.x - b.x, a.y - b.y); };
+
+  // Nearest open floor tile by breadth-first search over the whole grid (walls are crossed).
+  function nearestFloor(c, r) {
+    const seen = new Set([c + ',' + r]), q = [[c, r]];
+    for (let i = 0; i < q.length; i++) {
+      const [x, y] = q[i];
+      if (passable(x, y)) return { c: x, r: y };
+      for (const d of ALL_DIRS) {
+        const nx = x + d.x, ny = y + d.y, k = nx + ',' + ny;
+        if (nx < 0 || ny < 0 || nx >= COLS || ny >= ROWS || seen.has(k)) continue;
+        seen.add(k); q.push([nx, ny]);
+      }
+    }
+    return { c: j0.home.c, r: j0.home.r };
+  }
+  const j0 = { home: JUDGE_HOMES[0] };
+
+  function endAbility(j) {
+    if (!j.ab) return;
+    if (j.ab.name === 'rip' && j.free) {
+      const c = Math.max(0, Math.min(COLS - 1, Math.round(j.free.x)));
+      const r = Math.max(0, Math.min(ROWS - 1, Math.round(j.free.y)));
+      const t = nearestFloor(c, r);
+      j.c = t.c; j.r = t.r; j.t = 0; j.dir = null; j.free = null;
+    }
+    j.ab = null;
+  }
+
+  function canUse(j) {
+    if (j.cfg.ability === 'rip') return distToPlayer(j) > AB.ripMinDist;
+    if (j.cfg.ability === 'lockin') return !judges.some(k => ready(k) && distToPlayer(k) <= AB.lockinNear);
+    return true;
+  }
+
+  function fireAbility(j) {
+    const name = j.cfg.ability;
+    j.ab = { name, t: AB[name] };
+    if (name === 'rip') { const p = posOf(j); j.free = { x: p.x, y: p.y }; j.dir = null; j.t = 0; }
+    j.bubble = { text: j.cfg.catchphrase || '', t: AB.bubble };
+    Snd.play('ability-' + name);
+  }
+
+  function updateAbilities(j, dt) {
+    if (j.bubble && (j.bubble.t -= dt) <= 0) j.bubble = null;
+    if (j.ab && (!ready(j))) endAbility(j);
+    if (!ready(j)) return;
+    if (j.ab) {
+      if ((j.ab.t -= dt) <= 0) endAbility(j);
+      return;
+    }
+    if (!j.cfg.ability || !AB[j.cfg.ability]) return;
+    if ((j.cd -= dt) > 0) return;
+    if (canUse(j)) { fireAbility(j); j.cd = rand(AB.every); }
+    else j.cd = 0.5;                                          // condition not met: look again shortly
+  }
+
+  // Ripping: straight line at the player, one axis at a time, ignoring walls.
+  function ripMove(j, dt) {
+    const f = j.free, p = posOf(player);
+    const dx = p.x - f.x, dy = p.y - f.y;
+    let step = j.speed * dt;
+    const alignedX = Math.abs(dx) < 0.05, alignedY = Math.abs(dy) < 0.05;
+    const horiz = alignedX ? false : alignedY ? true : Math.abs(dx) >= Math.abs(dy);
+    if (horiz) f.x += Math.sign(dx) * Math.min(step, Math.abs(dx));
+    else f.y += Math.sign(dy) * Math.min(step, Math.abs(dy));
+    f.x = Math.max(0, Math.min(COLS - 1, f.x));
+    f.y = Math.max(0, Math.min(ROWS - 1, f.y));
+  }
+
+  function addPopup(text, pos, color) {
+    popups.push({ text, x: Math.round(pos.x * TILE) + 8, y: OY + Math.round(pos.y * TILE), t: POPUP_TIME, color: color || '#ffec27' });
+  }
+
+  // A judge is eaten: score doubles with every judge eaten in the same Ship It.
+  function eatJudge(j) {
+    const pts = 200 * 2 ** eatStreak++;
+    score += pts;
+    addPopup('+' + pts, posOf(j));
+    if (eatStreak >= 2) combo = { n: eatStreak, t: 1.4 };
+    endAbility(j); j.bubble = null; j.stun = 0;
+    Snd.play('eat-judge');
+    j.state = 'eaten'; j.timer = config.respawnTime; j.held = 0; j.scared = false;
+    syncUI();
+  }
+
+  function tickEffects(dt) {
+    shakeT = Math.max(0, shakeT - dt);
+    goT = Math.max(0, goT - dt);
+    if (combo && (combo.t -= dt) <= 0) combo = null;
+    for (const q of popups) q.t -= dt;
+    popups = popups.filter(q => q.t > 0);
+    for (const q of sparkles) q.t -= dt;
+    sparkles = sparkles.filter(q => q.t > 0);
+  }
+
+  function spawnDuck() {
+    const pt = playerTile(), spots = [];
+    for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+      if (!passable(c, r) || inPen(c, r)) continue;
+      if (Math.hypot(c - pt.c, r - pt.r) < DUCK.minDist) continue;
+      if (duckItems.some(k => k.c === c && k.r === r)) continue;
+      spots.push({ c, r });
+    }
+    if (!spots.length) return;
+    const t = spots[Math.floor(Math.random() * spots.length)];
+    duckItems.push({ c: t.c, r: t.r, age: 0 });
+    Snd.play('duck-spawn', 0.6);
+  }
+
+  function updateDucks(dt) {
+    // pickups appear, wait, then vanish
+    if ((duckSpawnT -= dt) <= 0) {
+      duckSpawnT = rand(DUCK.spawn);
+      if (duckItems.length < DUCK.maxOnBoard) spawnDuck();
+    }
+    const p = posOf(player);
+    duckItems = duckItems.filter(k => {
+      if ((k.age += dt) >= DUCK.life) return false;
+      if (duckHeld < DUCK.maxHeld && Math.hypot(p.x - k.c, p.y - k.r) < 0.6) {
+        duckHeld++;
+        Snd.play('duck-pickup');
+        syncUI();
+        return false;
+      }
+      return true;
+    });
+    // thrown ducks fly along the corridor in small steps so they cannot skip a wall or a judge
+    duckThrown = duckThrown.filter(k => {
+      k.age += dt;
+      let left = DUCK.speed * dt;
+      while (left > 1e-9) {
+        const s = Math.min(0.2, left);
+        left -= s;
+        k.x += k.d.x * s; k.y += k.d.y * s;
+        const lead = (v, dv) => Math.floor(v + dv * 0.4 + 0.5);
+        if (!passable(k.d.x ? lead(k.x, k.d.x) : Math.round(k.x), k.d.y ? lead(k.y, k.d.y) : Math.round(k.y))) return false;
+        for (const j of judges) {
+          if (j.state !== 'active') continue;
+          const q = posOf(j);
+          if (Math.hypot(k.x - q.x, k.y - q.y) > 0.7) continue;
+          if (j.scared) eatJudge(j);
+          else {
+            endAbility(j); j.bubble = null;
+            j.stun = DUCK.stun;
+            score += DUCK.bonus;
+            addPopup('+' + DUCK.bonus, posOf(j), '#ffffff');
+            Snd.play('stun');
+            syncUI();
+          }
+          return false;
+        }
+      }
+      return true;
+    });
+  }
+
+  function update(dt) {
+    if (paused) return;
+    tickEffects(dt);
+    if (state === 'intro') {
+      introT += dt;
+      if (introWhoosh < JUDGES.length && introT >= introWhoosh * INTRO_STEP) { Snd.play('whoosh'); introWhoosh++; }
+      return;
+    }
+    if (state === 'countdown') {
+      cdT += dt;
+      if (cdT >= 3 * CD_STEP) {
+        armed = true; goT = CD_STEP;
+        Snd.play('go');
+        setState('playing');
+        return;
+      }
+      const idx = Math.floor(cdT / CD_STEP);
+      if (idx !== cdIdx) { cdIdx = idx; Snd.play('countdown'); }
+      return;
+    }
+    if (state === 'caught') {
+      stateTimer -= dt;
+      if (stateTimer <= 0) {
+        if (lives > 0) { resetRound(); setState('countdown'); }
+        else setState('lost');
+      }
+      return;
+    }
+    if (state !== 'playing') return;
+
+    if (scaredTimer > 0) {
+      scaredTimer -= dt;
+      if (scaredTimer <= 0) { scaredTimer = 0; eatStreak = 0; for (const j of judges) j.scared = false; }
+    }
+
+    Music.duck(scaredTimer > 0);
+    if (scaredTimer > 0 && scaredTimer <= 2) Snd.loop('ship-it-ending', 0.6); else Snd.stop('ship-it-ending');
+
+    player.speed = config.playerSpeed;
+    if (player.dir) player.face = player.dir;
+    if (!playerFrozen()) advance(player, dt, choosePlayerDir, onPlayerArrive);
+    if (player.dir) player.face = player.dir;
+    if (state !== 'playing') return;                           // last pellet eaten
+    refreshDistMap();
+    updateDucks(dt);
+
+    // Judges get a little faster as the board empties.
+    const pressure = 0.15 * (1 - pelletsLeft / pelletsTotal);
+    for (const j of judges) {
+      if (j.state !== 'active') {
+        if (j.state === 'waiting' && !armed) continue;   // idle player: nobody comes out yet
+        j.timer = Math.max(0, j.timer - dt);
+        if (j.timer <= 0) {
+          // Never pop out in the player's face: hold while the player is close (by maze path).
+          const dist = distMap[j.home.r][j.home.c];
+          if (dist <= (j.held >= HOLD_CAP ? HOLD_DIST_CAPPED : HOLD_DIST)) { j.held += dt; continue; }
+          j.c = j.home.c; j.r = j.home.r; j.t = 0; j.dir = null;
+          j.state = 'active'; j.scared = false; j.held = 0;
+          j.cd = rand(AB.first); j.ab = null; j.free = null;
+          Snd.play('judge-release');
+        }
+        continue;
+      }
+      updateAbilities(j, dt);
+      if (j.stun > 0) { j.stun = Math.max(0, j.stun - dt); continue; }
+      const base = Math.min(0.97, j.cfg.speed + pressure);
+      const mul = j.ab && j.ab.name === 'hype' ? AB.hypeMul : 1;
+      j.speed = config.playerSpeed * config.judgeSpeedScale * (j.scared ? base * 0.6 : base * mul);
+      if (j.free) ripMove(j, dt);
+      else advance(j, dt, chooseJudgeDir);
+    }
+
+    // Collisions
+    const p = posOf(player);
+    for (const j of judges) {
+      if (j.state !== 'active') continue;
+      const q = posOf(j);
+      if (Math.hypot(p.x - q.x, p.y - q.y) > 0.7) continue;
+      if (j.scared) {
+        eatJudge(j);
+      } else if (j.stun > 0) {
+        continue;                                              // stunned judges cannot catch anyone
+      } else {
+        lives--;
+        lastCaughtBy = j.cfg.name;
+        setState('caught');
+        return;
+      }
+    }
+  }
+
+  // ───────────────────────── UI ─────────────────────────
+  // Everything is drawn into one low-resolution canvas; CSS scales it by a whole number.
+  const W = 496, H = 320;                       // logical canvas size in pixels (31 x 19 tiles + HUD strip)
+  const TILE = 16, HUD_H = 16, OY = HUD_H;      // maze starts below the HUD strip
+  const canvas = document.getElementById('game'), ctx = canvas.getContext('2d');
+  ctx.imageSmoothingEnabled = false;
+  const stage = document.getElementById('stage');
+
+  const C = {
+    bg: '#14121f', ink: '#eef0ff', muted: '#8c92c4', accent: '#3ee6c1',
+    wall: '#54479a', wallLight: '#8576d8', wallDark: '#352c68',
+    pellet: '#f4f1de', power: '#ff5ad9', powerDim: '#a8349a', scared: '#8aa0ff',
+    shadow: 'rgba(4,6,30,.62)',
+  };
+
+  let overlayMsg = null;                        // { title, lines[] } drawn in the canvas
+
+  function syncUI() {
+    overlayMsg = null;
+    if (state === 'won') {
+      overlayMsg = { title: 'SHIPPED IT!', lines: [`Final score ${score}`, '', 'ENTER = play again', 'ESC = home'], accent: '#ff9f43' };
+    } else if (state === 'lost') {
+      overlayMsg = { title: 'JUDGED.', lines: [`${lastCaughtBy} got you`, `Score ${score}`, '', 'ENTER = try again', 'ESC = home'], accent: '#ff5d73' };
+    }
+    const info = { state, score, lives, pelletsLeft, lastCaughtBy, ducks: duckHeld };
+    for (const cb of changeListeners) cb({ ...info });
+  }
+
+  // ───────────────────────── Rendering ─────────────────────────
+  const sprites = new Map();                    // judge name → 16x16 canvas
+  for (const cfg of JUDGES) {
+    sprites.set(cfg.name, Pixel.placeholder(cfg, 16));          // instant, replaced when the real face is ready
+    Pixel.loadFace(cfg, 16, 16).then(c => sprites.set(cfg.name, c));   // judges/<id>-16.png, else photo, else generated
+  }
+  Pixel.fontReady();
+
+  // Hand-drawn art from ASSETS.md, used wherever present; the built-in pixel art covers the rest.
+  let assets = {};
+  Pixel.loadAssets().then(m => { assets = m; paintWalls(); resize(); });
+
+  // The maze floor and the walls are drawn once, into two layers the size of the maze.
+  const floorLayer = Pixel.makeCanvas(COLS * TILE, ROWS * TILE);
+  const wallLayer = Pixel.makeCanvas(COLS * TILE, ROWS * TILE);
+  const isWall = (c, r) => r >= 0 && r < ROWS && c >= 0 && c < COLS && MAP[r][c] === '#';
+
+  function paintFloor() {
+    const g = floorLayer.getContext('2d');
+    g.imageSmoothingEnabled = false;
+    g.fillStyle = C.bg; g.fillRect(0, 0, floorLayer.width, floorLayer.height);       // fallback: plain dark floor
+    if (assets.background) {                                                          // background texture, 1 image px = 1 logical px
+      g.fillStyle = g.createPattern(assets.background, 'repeat');
+      g.fillRect(0, 0, floorLayer.width, floorLayer.height);
+    }
+    if (assets.floor) {                                                               // an explicit floor.png wins on corridor tiles
+      for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++)
+        if (!isWall(c, r)) g.drawImage(assets.floor, 0, 0, TILE, TILE, c * TILE, r * TILE, TILE, TILE);
+    }
+  }
+
+  // Thin walls: every wall tile is a centred square BAR px thick plus arms of the same thickness
+  // reaching the tile edge towards each neighbouring wall tile. Movement stays tile-based.
+  const BAR = 6, BAR0 = (TILE - BAR) / 2;
+  function wallMask() {
+    const m = Pixel.makeCanvas(COLS * TILE, ROWS * TILE), g = m.getContext('2d');
+    g.fillStyle = '#fff';
+    for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+      if (!isWall(c, r)) continue;
+      const x = c * TILE, y = r * TILE, e = BAR0 + BAR;
+      g.fillRect(x + BAR0, y + BAR0, BAR, BAR);
+      if (isWall(c, r - 1)) g.fillRect(x + BAR0, y, BAR, BAR0);
+      if (isWall(c, r + 1)) g.fillRect(x + BAR0, y + e, BAR, TILE - e);
+      if (isWall(c - 1, r)) g.fillRect(x, y + BAR0, BAR0, BAR);
+      if (isWall(c + 1, r)) g.fillRect(x + e, y + BAR0, TILE - e, BAR);
+    }
+    return m;
+  }
+
+  function paintWalls() {
+    paintFloor();
+    const g = wallLayer.getContext('2d');
+    g.imageSmoothingEnabled = false;
+    g.clearRect(0, 0, wallLayer.width, wallLayer.height);
+    if (assets.walls) {
+      // a supplied 16-tile sheet still wins: full tiles chosen by neighbour mask (up 1, right 2, down 4, left 8)
+      for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+        if (!isWall(c, r)) continue;
+        const m = (isWall(c, r - 1) ? 1 : 0) | (isWall(c + 1, r) ? 2 : 0) | (isWall(c, r + 1) ? 4 : 0) | (isWall(c - 1, r) ? 8 : 0);
+        g.drawImage(assets.walls, m * TILE, 0, TILE, TILE, c * TILE, r * TILE, TILE, TILE);
+      }
+      return;
+    }
+    const mask = wallMask(), w = wallLayer.width, h = wallLayer.height;
+    // 1 px darker outline: the bars grown by one pixel in the four directions
+    const edge = Pixel.makeCanvas(w, h), eg = edge.getContext('2d');
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) eg.drawImage(mask, dx, dy);
+    eg.globalCompositeOperation = 'source-in';
+    eg.fillStyle = assets.wall ? '#040a38' : '#0a1050'; eg.fillRect(0, 0, w, h);
+    g.drawImage(edge, 0, 0);
+    // fill: wall.png as a pattern clipped to the bars (solid navy without it)
+    const fill = Pixel.makeCanvas(w, h), fg = fill.getContext('2d');
+    fg.fillStyle = assets.wall ? fg.createPattern(assets.wall, 'repeat') : (assets.background || assets.floor ? '#0b1670' : '#2a3cb0');
+    fg.fillRect(0, 0, w, h);
+    fg.globalCompositeOperation = 'destination-in';
+    fg.drawImage(mask, 0, 0);
+    g.drawImage(fill, 0, 0);
+  }
+  paintWalls();
+
+  // Sprite + 1 px dark drop shadow (down and right), cached per image frame. Returns a canvas one pixel larger.
+  const shadowCache = new WeakMap();
+  function shadowed(img, sx, fw, fh) {
+    let m = shadowCache.get(img);
+    if (!m) shadowCache.set(img, m = new Map());
+    const key = sx + ':' + fw + ':' + fh;
+    if (m.has(key)) return m.get(key);
+    const cv = Pixel.makeCanvas(fw + 1, fh + 1), g = cv.getContext('2d');
+    g.imageSmoothingEnabled = false;
+    const sil = Pixel.makeCanvas(fw, fh), sg = sil.getContext('2d');
+    sg.drawImage(img, sx, 0, fw, fh, 0, 0, fw, fh);
+    sg.globalCompositeOperation = 'source-in'; sg.fillStyle = C.shadow; sg.fillRect(0, 0, fw, fh);
+    g.drawImage(sil, 1, 1);
+    g.drawImage(img, sx, 0, fw, fh, 0, 0, fw, fh);
+    m.set(key, cv);
+    return cv;
+  }
+
+  // Built-in player: a pale 16x16 ghost, two float frames x look direction. Used when player.png is missing.
+  // Rows of the 14x14 body: O outline, f fill. Frame 1 wiggles the hem and floats one pixel higher.
+  const GHOST = [
+    [ '....OOOOOO....', '...OffffffO...', '..OffffffffO..', '.OffffffffffO.', '.OffffffffffO.', 'OffffffffffffO', 'OffffffffffffO',
+      'OffffffffffffO', 'OffffffffffffO', 'OffffffffffffO', 'OffffffffffffO', 'OffffffffffffO', 'OfffOffffOfffO', 'OOO.OOOOOO.OOO' ],
+    [ '....OOOOOO....', '...OffffffO...', '..OffffffffO..', '.OffffffffffO.', '.OffffffffffO.', 'OffffffffffffO', 'OffffffffffffO',
+      'OffffffffffffO', 'OffffffffffffO', 'OffffffffffffO', 'OffffffffffffO', 'OffffffffffffO', 'OffOffffffOffO', 'OOOOO.OOOOOO.O' ],
+  ];
+  const GHOST_FILL = ['#ffffff', '#fbf9ff', '#f3efff', '#ebe5ff', '#e2daff', '#d9d0fb', '#cfc4f6'];   // white at the top, lavender at the hem
+  const GHOST_LINE = '#7360b4';
+  const playerSprites = {};
+  function playerSprite(face, frame) {
+    const key = face.name + frame;
+    if (playerSprites[key]) return playerSprites[key];
+    const cv = Pixel.makeCanvas(16, 16), g = cv.getContext('2d');
+    const oy = frame ? 0 : 1;                                   // frame 1 floats one pixel higher
+    GHOST[frame].forEach((row, j) => {
+      for (let i = 0; i < 14; i++) {
+        const ch = row[i];
+        if (ch === '.') continue;
+        g.fillStyle = ch === 'O' ? GHOST_LINE : GHOST_FILL[Math.min(GHOST_FILL.length - 1, Math.floor(j / 2))];
+        g.fillRect(1 + i, oy + 1 + j, 1, 1);
+      }
+    });
+    // two dark oval eyes (2 x 3 px) that look where we are heading
+    const ex = face.x, ey = face.y === 0 ? 0 : face.y;
+    g.fillStyle = '#2a2140';
+    for (const x0 of [4, 9]) { g.fillRect(x0 + ex, oy + 4 + ey, 2, 3); }
+    g.fillStyle = '#ffffff';                                    // tiny sparkle so the eyes read as glossy
+    for (const x0 of [4, 9]) g.fillRect(x0 + ex, oy + 4 + ey, 1, 1);
+    // small pink blush under each eye
+    g.fillStyle = '#ff9ec4';
+    g.fillRect(2 + (ex < 0 ? -0 : 0), oy + 8, 2, 1); g.fillRect(12, oy + 8, 2, 1);
+    return (playerSprites[key] = cv);
+  }
+
+  // Pixel heart for the lives counter.
+  const HEART = ['.XX.XX.', 'XXXXXXX', 'XXXXXXX', '.XXXXX.', '..XXX..', '...X...'];
+  function heart(x, y, color) {
+    ctx.fillStyle = color;
+    HEART.forEach((row, j) => { for (let i = 0; i < 7; i++) if (row[i] === 'X') ctx.fillRect(x + i, y + j, 1, 1); });
+  }
+
+  function drawHUD() {
+    ctx.fillStyle = C.bg; ctx.fillRect(0, 0, W, HUD_H);
+    ctx.fillStyle = C.wallDark; ctx.fillRect(0, HUD_H - 1, W, 1);
+    const ty = 4;
+    let x = 4;
+    x += Pixel.text(ctx, 'SCORE ', x, ty, C.muted) ;
+    Pixel.text(ctx, String(score), x, ty, C.ink);
+    if (Snd.muted) Pixel.text(ctx, 'MUTE', 108, ty, '#ff5d73');
+    for (let i = 0; i < duckHeld; i++) drawDuck(158 + i * 14 + 6, 8, false, 12);       // ducks in hand
+    // lives: centred
+    const n = Math.max(0, lives);
+    const lw = 5 * 8 + 4 + (n <= 5 ? n * 9 : 7 + 4 + String(n).length * 8 + 8);
+    let lx = Math.round((W - lw) / 2);
+    lx += Pixel.text(ctx, 'LIVES', lx, ty, C.muted) + 4;
+    const icon = (i) => { if (assets.life) ctx.drawImage(assets.life, lx + i * 9, 4, 8, 8); else heart(lx + i * 9, 4, '#ff5d73'); };
+    if (n <= 5) for (let i = 0; i < n; i++) icon(i);
+    else { icon(0); Pixel.text(ctx, 'x' + n, lx + 11, ty, C.ink); }
+    const right = Pixel.text(ctx, String(pelletsLeft), W - 4, ty, C.ink, 8, 'right');
+    Pixel.text(ctx, 'LEFT ', W - 4 - right, ty, C.muted, 8, 'right');
+  }
+
+  // Built-in Ship It pellet: a magenta diamond with a white highlight, two blink frames.
+  const powerBuiltin = [0, 1].map(blink => {
+    const cv = Pixel.makeCanvas(TILE, TILE), g = cv.getContext('2d');
+    g.fillStyle = blink ? C.powerDim : C.power;
+    g.fillRect(7, 5, 2, 6); g.fillRect(6, 6, 4, 4); g.fillRect(5, 7, 6, 2);
+    g.fillStyle = '#ffffff';
+    g.fillRect(7, 6, 1, 1); if (!blink) g.fillRect(6, 7, 1, 1);
+    return cv;
+  });
+
+  function drawPellets(time) {
+    const blink = Math.floor(time * 3) % 2 === 0;
+    for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+      const kind = pellets[r][c];
+      if (!kind) continue;
+      const x = c * TILE, y = OY + r * TILE;
+      if (kind === 1) {
+        if (assets.pellet) ctx.drawImage(shadowed(assets.pellet, 0, TILE, TILE), x, y);
+        else {
+          ctx.fillStyle = C.shadow; ctx.fillRect(x + 8, y + 8, 2, 2);
+          ctx.fillStyle = C.pellet; ctx.fillRect(x + 7, y + 7, 2, 2);
+        }
+      } else if (assets.power) {
+        ctx.drawImage(shadowed(assets.power, (blink ? 0 : 1) * TILE, TILE, TILE), x, y);
+      } else {
+        ctx.drawImage(shadowed(powerBuiltin[blink ? 0 : 1], 0, TILE, TILE), x, y);
+      }
+    }
+  }
+
+  // Player art. player.png frames are square (frame size = image height) and drawn 1:1, centred on the tile
+  // (a 20 px frame overlaps the corridor edge by 2 px; it is never scaled). 1 frame: the same picture for every
+  // direction; 2 frames: a float animation (about 4 per second while moving, frame 0 when still);
+  // 8 frames: right x2, left x2, up x2, down x2.
+  function drawPlayer(time) {
+    const p = posOf(player);
+    const tx = Math.round(p.x * TILE), ty = OY + Math.round(p.y * TILE);       // tile origin
+    const moving = state === 'playing' && player.dir;
+    const caught = state === 'caught';
+    const k = Math.max(0, stateTimer / 1.2);
+    const pa = assets.player;
+    if (caught && assets.playerCaught) {
+      const n = Math.max(1, Math.floor(assets.playerCaught.width / TILE));
+      const f = Math.min(n - 1, Math.floor((1 - k) * n));
+      ctx.drawImage(assets.playerCaught, f * TILE, 0, TILE, TILE, tx, ty, TILE, TILE);
+      return;
+    }
+    let src, sx = 0, fs = TILE, bob = 0, plain = null;
+    if (pa) {
+      fs = pa.naturalHeight;
+      const n = Math.max(1, Math.round(pa.naturalWidth / fs));
+      let f = 0;
+      if (n >= 8) { f = ({ right: 0, left: 1, up: 2, down: 3 }[player.face.name]) * 2 + (moving ? Math.floor(time * 8) % 2 : 0); }
+      else if (n === 2) { f = moving ? Math.floor(time * 4) % 2 : 0; bob = f; }
+      else { bob = moving ? Math.floor(time * 8) % 2 : 0; }
+      src = pa; sx = f * fs;
+    } else {
+      const f = moving ? Math.floor(time * 6) % 2 : 0;
+      plain = playerSprite(player.face, f);
+      src = plain; fs = TILE;
+    }
+    if (caught) {
+      // shrink in whole-pixel steps, flickering, then vanish
+      const s = Math.round(fs * k);
+      if (s < 2 || Math.floor(time * 20) % 2 === 0) return;
+      const cx = tx + TILE / 2, cy = ty + TILE / 2;
+      ctx.drawImage(src, sx, 0, fs, fs, Math.round(cx - s / 2), Math.round(cy - s / 2), s, s);
+      return;
+    }
+    const x = tx + Math.floor((TILE - fs) / 2), y = ty + Math.floor((TILE - fs) / 2) - bob;
+    ctx.drawImage(shadowed(src, sx, fs, fs), x, y);
+  }
+
+  function dotted(x, y, color) {
+    ctx.fillStyle = color;
+    for (let i = 0; i < TILE; i += 2) {
+      ctx.fillRect(x + i, y, 1, 1); ctx.fillRect(x + i, y + TILE - 1, 1, 1);
+      ctx.fillRect(x, y + i, 1, 1); ctx.fillRect(x + TILE - 1, y + i, 1, 1);
+    }
+  }
+
+  function tagBox(label, cx, bottom, color, bg) {
+    const w = Pixel.textWidth(ctx, label, 8) + 2, h = 10;
+    const x = Math.max(0, Math.min(W - w, Math.round(cx - w / 2))), y = bottom - h;
+    if (y < HUD_H) return;                                      // does not fit: skip
+    ctx.fillStyle = bg || C.bg; ctx.fillRect(x, y, w, h);
+    Pixel.text(ctx, label, x + 1, y + 1, color, 8);
+  }
+
+  function drawJudge(j, time) {
+    const rip = j.ab && j.ab.name === 'rip';
+    ctx.save();
+    if (rip) ctx.globalAlpha = 0.6;
+    drawJudgeBody(j, time);
+    ctx.restore();
+    if (j.state !== 'active') return;
+    const p = posOf(j), x = Math.round(p.x * TILE), y = OY + Math.round(p.y * TILE);
+    if (j.stun > 0) {                                           // three stars circling above the head
+      for (let i = 0; i < 3; i++) {
+        const a = time * 7 + i * 2.094;
+        const sx = x + 8 + Math.round(Math.cos(a) * 7), sy = y - 4 + Math.round(Math.sin(a) * 3);
+        ctx.fillStyle = i % 2 ? '#ffffff' : '#ffec27';
+        ctx.fillRect(sx - 1, sy, 3, 1); ctx.fillRect(sx, sy - 1, 1, 3);
+      }
+    }
+    if (j.ab && j.ab.name === 'hype' && j.dir) {
+      ctx.fillStyle = j.cfg.color;
+      const sx = -j.dir.x, sy = -j.dir.y, ph = Math.floor(time * 20);
+      for (let i = 0; i < 3; i++) {
+        const off = 2 + ((ph + i * 3) % 5) * 2, lat = (i - 1) * 4 + 7;
+        if (sx) ctx.fillRect(sx > 0 ? x + TILE + off : x - off - 5, y + lat, 5, 1);
+        else ctx.fillRect(x + lat, sy > 0 ? y + TILE + off : y - off - 5, 1, 5);
+      }
+    }
+    if (huddleActive() && ready(j)) {
+      const g = 2 + Math.floor(time * 6) % 2;
+      ctx.fillStyle = judges.find(k => k.ab && k.ab.name === 'huddle').cfg.color;
+      const x0 = x - g, y0 = y - g, s = TILE + g * 2;
+      ctx.fillRect(x0 + 2, y0, s - 4, 1); ctx.fillRect(x0 + 2, y0 + s - 1, s - 4, 1);
+      ctx.fillRect(x0, y0 + 2, 1, s - 4); ctx.fillRect(x0 + s - 1, y0 + 2, 1, s - 4);
+      ctx.fillRect(x0 + 1, y0 + 1, 1, 1); ctx.fillRect(x0 + s - 2, y0 + 1, 1, 1);
+      ctx.fillRect(x0 + 1, y0 + s - 2, 1, 1); ctx.fillRect(x0 + s - 2, y0 + s - 2, 1, 1);
+    }
+  }
+
+  // Corner brackets around the player while Seba's lock-in holds them.
+  function drawLock() {
+    const lk = judges.find(j => j.ab && j.ab.name === 'lockin');
+    if (!lk) return;
+    const p = posOf(player), x = Math.round(p.x * TILE) - 2, y = OY + Math.round(p.y * TILE) - 2, s = TILE + 4, L = 4;
+    ctx.fillStyle = lk.cfg.color;
+    for (const [cx, cy, sx, sy] of [[x, y, 1, 1], [x + s - 1, y, -1, 1], [x, y + s - 1, 1, -1], [x + s - 1, y + s - 1, -1, -1]]) {
+      ctx.fillRect(sx > 0 ? cx : cx - L + 1, cy, L, 1);
+      ctx.fillRect(cx, sy > 0 ? cy : cy - L + 1, 1, L);
+    }
+  }
+
+  function abilityIcon(name) {
+    return assets['ability' + name.charAt(0).toUpperCase() + name.slice(1)] || null;
+  }
+
+  function drawBubble(j) {
+    const b = j.bubble;
+    if (!b || j.state !== 'active') return;
+    const icon = abilityIcon(j.cfg.ability);
+    const tw = Pixel.textWidth(ctx, b.text, 8);
+    const w = Math.min(W, tw + 10 + (icon ? 18 : 0)), h = icon ? 22 : 14;
+    const p = posOf(j), jx = Math.round(p.x * TILE) + 8, jy = OY + Math.round(p.y * TILE);
+    const x = Math.max(0, Math.min(W - w, Math.round(jx - w / 2)));
+    let y = jy - 14 - h, below = false;                          // above the name tag
+    if (y < HUD_H) { y = jy + TILE + 3; below = true; }
+    if (y + h > H) y = H - h;
+    const col = j.cfg.color;
+    if (assets.bubble) Pixel.nineSlice(ctx, assets.bubble, x, y, w, h, 8);
+    else {
+      ctx.fillStyle = col; ctx.fillRect(x, y, w, h);
+      ctx.fillStyle = '#14121f'; ctx.fillRect(x + 1, y + 1, w - 2, h - 2);
+    }
+    // tail
+    const tx = Math.max(x + 4, Math.min(x + w - 5, jx));
+    for (let i = 0; i < 3; i++) {
+      const ty = below ? y - 1 - i : y + h + i;
+      ctx.fillStyle = col; ctx.fillRect(tx - (2 - i), ty, 5 - i * 2, 1);
+      if (i < 2) {
+        ctx.fillStyle = '#14121f'; ctx.fillRect(tx - (1 - i), ty, 3 - i * 2, 1);
+        ctx.fillStyle = col; ctx.fillRect(tx - (2 - i), ty, 1, 1); ctx.fillRect(tx + (2 - i), ty, 1, 1);
+      }
+    }
+    if (!assets.bubble) { ctx.fillStyle = '#14121f'; ctx.fillRect(tx - 1, below ? y : y + h - 1, 3, 1); }
+    let tx0 = x + 5;
+    if (icon) { ctx.drawImage(icon, 0, 0, 16, 16, x + 4, y + Math.floor((h - 16) / 2), 16, 16); tx0 = x + 22; }
+    Pixel.text(ctx, b.text, tx0, y + Math.floor((h - 8) / 2), '#eef0ff', 8);
+  }
+
+  function drawJudgeBody(j, time) {
+    const hx = j.home.c * TILE, hy = OY + j.home.r * TILE;
+    if (j.state === 'eaten') {
+      // dotted outline at home with the seconds left
+      ctx.save(); ctx.globalAlpha = 0.75;
+      dotted(hx, hy, j.cfg.color);
+      Pixel.text(ctx, String(Math.max(1, Math.ceil(j.timer))), hx + 8, hy + 4, j.cfg.color, 8, 'center');
+      ctx.restore();
+      return;
+    }
+    const p = posOf(j);
+    let x = Math.round(p.x * TILE), y = OY + Math.round(p.y * TILE);
+    const waiting = j.state === 'waiting';
+    const flashing = j.scared && scaredTimer < 2;
+    const white = flashing && Math.floor(time * 6) % 2 === 0;
+    if (j.scared) x += Math.floor(time * 20 + j.id) % 2 === 0 ? 0 : 1;   // jitter by whole pixels
+
+    // keep pellets from showing through: repaint the floor under the judge, then a 1 px drop shadow
+    ctx.drawImage(floorLayer, x, y - OY, TILE, TILE, x, y, TILE, TILE);
+    ctx.fillStyle = C.shadow; ctx.fillRect(x + 1, y + 1, TILE, TILE);
+    ctx.save();
+    if (waiting) ctx.globalAlpha = 0.5;
+    ctx.drawImage(sprites.get(j.cfg.name), x, y, TILE, TILE);
+    ctx.restore();
+    if (j.scared) {
+      if (assets.judgeScared) ctx.drawImage(assets.judgeScared, x, y, TILE, TILE);
+      else {
+        ctx.fillStyle = white ? 'rgba(255,255,255,.7)' : 'rgba(60,90,255,.55)';
+        ctx.fillRect(x + 1, y + 1, TILE - 2, TILE - 2);
+      }
+    }
+    // 1px border in the judge colour (blue when scared, white on the flash)
+    let border = j.scared ? (white ? '#ffffff' : C.scared) : j.cfg.color;
+    if (waiting && ((armed && j.timer <= 1) || j.held > 0) && Math.floor(time * 6) % 2 === 0) border = '#ffffff';
+    if (assets.judgeFrame) {
+      ctx.drawImage(Pixel.tint(assets.judgeFrame, border), x - 1, y - 1);   // 18x18 frame, recoloured
+    } else {
+      ctx.fillStyle = border;
+      ctx.fillRect(x, y, TILE, 1); ctx.fillRect(x, y + TILE - 1, TILE, 1);
+      ctx.fillRect(x, y, 1, TILE); ctx.fillRect(x + TILE - 1, y, 1, TILE);
+    }
+
+    let tagBottom = y - 1;
+    if (j.scared && scaredTimer > 0) {
+      // "Ship It" timer: a bar of whole pixels that shrinks as the scare runs out
+      const frac = Math.min(1, scaredTimer / config.shipItTime);
+      const n = Math.max(1, Math.ceil((TILE - 2) * frac));
+      ctx.fillStyle = C.bg; ctx.fillRect(x, y - 6, TILE, 6);
+      ctx.fillStyle = C.power; ctx.fillRect(x + 1, y - 5, n, 4);
+      tagBottom = y - 6;
+    }
+    if (waiting) {
+      const label = String(Math.max(1, Math.ceil(j.timer)));
+      tagBox(label, x + 8, tagBottom, '#ffffff');
+    } else if (!(j.stun > 0)) {
+      tagBox(j.scared ? 'SHIP IT?!' : j.cfg.name, x + 8, tagBottom, j.scared ? C.scared : C.ink);
+    }
+  }
+
+
+  // Built-in rubber duck: 12x12, facing right. O outline, y body, o beak, e eye, w highlight.
+  const DUCK_ART = [
+    '...OOOO.....',
+    '..OyyyyO....',
+    '.OyyeyyyOO..',
+    '.OyyyyyOooO.',
+    '.OyyyyyOOOO.',
+    '..OyyyyO....',
+    '.OOyyyyOOO..',
+    'OyyyyyyyyyO.',
+    'OywyyyyyyyyO',
+    'OyywyyyyyyyO',
+    '.OyyyyyyyyO.',
+    '..OOOOOOOO..',
+  ];
+  const DUCK_COLORS = { O: '#8a5a12', y: '#ffd93a', o: '#ff8a1f', e: '#2a2140', w: '#fff4a8' };
+  const duckBuiltin = (() => {
+    const cv = Pixel.makeCanvas(12, 12), g = cv.getContext('2d');
+    DUCK_ART.forEach((row, j) => {
+      for (let i = 0; i < 12; i++) {
+        const c = DUCK_COLORS[row[i]];
+        if (c) { g.fillStyle = c; g.fillRect(i, j, 1, 1); }
+      }
+    });
+    return cv;
+  })();
+
+  // Duck centred on (cx, cy); `size` is the drawn size (assets/sprites/duck.png is 16 px, the built-in one 12 px).
+  function drawDuck(cx, cy, flip, size) {
+    const src = assets.duck || duckBuiltin, s = size || (assets.duck ? 16 : 12);
+    ctx.save();
+    ctx.translate(cx, cy);
+    if (flip) ctx.scale(-1, 1);
+    ctx.drawImage(src, 0, 0, src.width, src.height, -(s >> 1), -(s >> 1), s, s);
+    ctx.restore();
+  }
+
+  function drawDucks(time) {
+    for (const k of duckItems) {
+      if (k.age > DUCK.life - DUCK.blink && Math.floor(time * 8) % 2 === 0) continue;   // blink before vanishing
+      const cx = k.c * TILE + 8, cy = OY + k.r * TILE + 8;
+      ctx.fillStyle = C.shadow; ctx.fillRect(cx - 4, cy + 5, 9, 2);
+      drawDuck(cx, cy - (Math.floor(time * 3) % 2), false);
+    }
+  }
+
+  function drawThrown() {
+    for (const k of duckThrown) {
+      const cx = Math.round(k.x * TILE) + 8, cy = OY + Math.round(k.y * TILE) + 8;
+      drawDuck(cx, cy, (k.d.x < 0) !== (Math.floor(k.age * 14) % 2 === 1));        // flips back and forth as it flies
+    }
+  }
+
+  function drawSparkles() {
+    for (const q of sparkles) {
+      const x = Math.round(q.x), y = Math.round(q.y);
+      ctx.fillStyle = '#ffffff';
+      if (q.t > 0.08) {                                         // frame 1: plus
+        ctx.fillRect(x - 2, y, 5, 1); ctx.fillRect(x, y - 2, 1, 5);
+      } else {                                                  // frame 2: diagonal cross
+        ctx.fillStyle = '#ffec27';
+        for (const [dx, dy] of [[-2, -2], [2, -2], [-2, 2], [2, 2], [-1, -1], [1, -1], [-1, 1], [1, 1]]) ctx.fillRect(x + dx, y + dy, 1, 1);
+      }
+    }
+  }
+
+  function shadowText(str, x, y, color, size) {
+    Pixel.text(ctx, str, x + (size > 16 ? 3 : 1), y + (size > 16 ? 3 : 1), '#000000', size, 'center');
+    Pixel.text(ctx, str, x, y, color, size, 'center');
+  }
+
+  function drawPopups() {
+    for (const q of popups) {
+      const k = q.t / POPUP_TIME;
+      ctx.save();
+      ctx.globalAlpha = Math.min(1, k * 1.6);
+      shadowText(q.text, Math.max(20, Math.min(W - 20, q.x)), Math.max(HUD_H, q.y - 4 - Math.round((1 - k) * 16)), q.color, 8);
+      ctx.restore();
+    }
+    if (combo) {
+      ctx.save();
+      ctx.globalAlpha = Math.min(1, combo.t * 3);
+      shadowText('COMBO x' + combo.n, Math.floor(W / 2), OY + 3, '#ff9f43', 8);
+      ctx.restore();
+    }
+  }
+
+  function drawCountdown() {
+    ctx.fillStyle = 'rgba(20,18,31,.35)'; ctx.fillRect(0, OY, W, H - OY);
+    const idx = Math.min(2, Math.floor(cdT / CD_STEP)), k = (cdT % CD_STEP) / CD_STEP;
+    const size = k < 0.2 ? 80 : 64;
+    const cy = OY + Math.floor((H - OY) / 2) - Math.floor(size / 2);
+    shadowText(String(3 - idx), Math.floor(W / 2), cy, ['#ff5d73', '#ff9f43', '#ffec27'][idx], size);
+    const msg = lastCaughtBy ? `CAUGHT BY ${lastCaughtBy.toUpperCase()}  -  ${lives} ${lives === 1 ? 'LIFE' : 'LIVES'} LEFT` : 'GET READY';
+    shadowText(msg, Math.floor(W / 2), cy + size + 14, C.ink, 8);
+  }
+
+  function drawGo() {
+    const k = goT / CD_STEP;
+    ctx.save();
+    ctx.globalAlpha = Math.min(1, k * 2);
+    shadowText('GO!', Math.floor(W / 2), OY + Math.floor((H - OY) / 2) - 32, C.accent, 64);
+    ctx.restore();
+  }
+
+  // ── Intro: each judge slides in with portrait, name, title and ability ──
+  const ABILITY_LABEL = { hype: 'HYPE', rip: 'RIP', huddle: 'HUDDLE', lockin: 'LOCK-IN' };
+  const introFaces = new Map();                 // judge name → portrait canvas (drawn at 64x64)
+  for (const cfg of JUDGES) {
+    introFaces.set(cfg.name, Pixel.placeholder(cfg, 32));
+    Pixel.loadFace(cfg, 64, 32).then(c => introFaces.set(cfg.name, c));       // judges/<id>-64.png, else photo, else generated
+  }
+  function wrapText(str, maxW, size) {
+    const lines = [];
+    let cur = '';
+    for (const w of String(str || '').split(' ')) {
+      const t = cur ? cur + ' ' + w : w;
+      if (cur && Pixel.textWidth(ctx, t, size) > maxW) { lines.push(cur); cur = w; } else cur = t;
+    }
+    if (cur) lines.push(cur);
+    return lines;
+  }
+
+  function drawIntro(time) {
+    ctx.fillStyle = C.bg; ctx.fillRect(0, 0, W, H);
+    if (assets.background) { ctx.fillStyle = ctx.createPattern(assets.background, 'repeat'); ctx.fillRect(0, 0, W, H); }
+    ctx.fillStyle = 'rgba(20,18,31,.55)'; ctx.fillRect(0, 0, W, H);
+    shadowText('MEET THE JUDGES', Math.floor(W / 2), 22, C.accent, 16);
+    const n = JUDGES.length, colW = Math.floor(W / n);
+    JUDGES.forEach((cfg, i) => {
+      const p = Math.max(0, Math.min(1, (introT - i * INTRO_STEP) / 0.45));
+      if (p <= 0) return;
+      const e = 1 - Math.pow(1 - p, 3);
+      const cx = i * colW + Math.floor(colW / 2) + Math.round((1 - e) * 180);
+      ctx.save();
+      ctx.globalAlpha = e;
+      const px = cx - 36, py = 62;
+      Pixel.frame(ctx, px, py, 72, 72, cfg.color, 4, '#14121f');
+      const face = introFaces.get(cfg.name);
+      ctx.drawImage(face, 0, 0, face.width, face.height, px + 4, py + 4, 64, 64);
+      let y = py + 72 + 10;
+      shadowText(cfg.name, cx, y, cfg.color, 8); y += 14;
+      for (const l of wrapText(cfg.title, colW - 8, 8)) { shadowText(l, cx, y, C.muted, 8); y += 11; }
+      y += 8;
+      shadowText(ABILITY_LABEL[cfg.ability] || '', cx, y, '#ff9f43', 8); y += 13;
+      for (const l of wrapText(cfg.blurb, colW - 12, 8)) { shadowText(l, cx, y, C.ink, 8); y += 11; }
+      ctx.restore();
+    });
+    shadowText('ARROWS / WASD  move      SPACE  throw a duck', Math.floor(W / 2), 262, C.muted, 8);
+    shadowText('P  pause      M  mute      ESC  home', Math.floor(W / 2), 275, C.muted, 8);
+    if (introT >= n * INTRO_STEP && Math.floor(time * 2) % 2 === 0) shadowText('PRESS ENTER', Math.floor(W / 2), 296, '#ffffff', 8);
+  }
+
+  function drawPause() {
+    ctx.fillStyle = 'rgba(10,8,20,.7)'; ctx.fillRect(0, 0, W, H);
+    shadowText('PAUSED', Math.floor(W / 2), Math.floor(H / 2) - 16, '#ffffff', 16);
+    shadowText('P = resume', Math.floor(W / 2), Math.floor(H / 2) + 10, C.muted, 8);
+  }
+
+  function wrapPanel(msg) {
+    // measure
+    const tSize = Pixel.textWidth(ctx, msg.title, 16) <= W - 40 ? 16 : 8;
+    let w = Pixel.textWidth(ctx, msg.title, tSize);
+    for (const l of msg.lines) w = Math.max(w, Pixel.textWidth(ctx, l, 8));
+    const pad = 12;
+    const h = pad * 2 + tSize + 8 + msg.lines.length * 11 - 3;
+    return { tSize, w: w + pad * 2, h, pad };
+  }
+
+  function drawOverlay(msg) {
+    ctx.fillStyle = 'rgba(20,18,31,.72)'; ctx.fillRect(0, OY, W, H - OY);
+    const m = wrapPanel(msg);
+    const pw = m.w + (m.w % 2), ph = m.h;
+    const px = Math.floor((W - pw) / 2), py = OY + Math.floor((H - OY - ph) / 2);
+    ctx.fillStyle = 'rgba(0,0,0,.55)'; ctx.fillRect(px + 3, py + 3, pw, ph);           // block shadow
+    if (assets.panel) Pixel.nineSlice(ctx, assets.panel, px, py, pw, ph, 8);
+    else {
+      Pixel.frame(ctx, px, py, pw, ph, C.wallLight, 2, '#1d1936');
+      Pixel.frame(ctx, px + 2, py + 2, pw - 4, ph - 4, C.wallDark, 1);
+    }
+    const cx = Math.floor(W / 2);
+    Pixel.text(ctx, msg.title, cx + 2, py + m.pad + 2, '#000000', m.tSize, 'center');   // chunky shadow
+    Pixel.text(ctx, msg.title, cx, py + m.pad, msg.accent, m.tSize, 'center');
+    let y = py + m.pad + m.tSize + 8;
+    for (const l of msg.lines) { if (l) Pixel.text(ctx, l, cx, y, C.ink, 8, 'center'); y += 11; }
+  }
+
+  function render(time) {
+    ctx.fillStyle = C.bg; ctx.fillRect(0, 0, W, H);
+    ctx.save();
+    if (shakeT > 0) {                                          // decaying shake, whole logical pixels
+      const m = Math.round(SHAKE_PX * shakeT / SHAKE_TIME);
+      ctx.translate(Math.round((Math.random() * 2 - 1) * m), Math.round((Math.random() * 2 - 1) * m));
+    }
+    if (state === 'intro') drawIntro(time);
+    else {
+      ctx.drawImage(floorLayer, 0, OY);
+      ctx.drawImage(wallLayer, 0, OY);
+      drawPellets(time);
+      drawDucks(time);
+      for (const j of judges) drawJudge(j, time);
+      drawThrown();
+      drawPlayer(time);
+      drawLock();
+      drawSparkles();
+      for (const j of judges) drawBubble(j);
+      drawPopups();
+      drawHUD();
+      if (state === 'countdown') drawCountdown();
+      else if (goT > 0 && state === 'playing') drawGo();
+      if (overlayMsg) drawOverlay(overlayMsg);
+    }
+    if (paused) drawPause();
+    ctx.restore();
+  }
+
+  // Largest whole number of device pixels per logical pixel that fits the window.
+  function resize() {
+    const s = Pixel.integerScale(window.innerWidth, window.innerHeight, W, H, window.devicePixelRatio || 1);
+    stage.style.width = (W * s) + 'px';
+    stage.style.height = (H * s) + 'px';
+    if (assets.background) {                    // tiled texture around the canvas, same integer scale
+      const bg = assets.background, b = document.body.style;
+      // the letterbox keeps the texture, darkened to about 45% so the maze stands out from its surroundings
+      b.backgroundImage = 'linear-gradient(rgba(0,0,0,.55), rgba(0,0,0,.55)), url("' + bg.src + '")';
+      b.backgroundSize = 'auto, ' + (bg.naturalWidth * s) + 'px ' + (bg.naturalHeight * s) + 'px';
+      b.backgroundPosition = 'center center';
+      b.backgroundRepeat = 'repeat';
+      b.imageRendering = 'pixelated';
+    }
+  }
+
+  // ───────────────────────── Loop ─────────────────────────
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    update(dt);
+    render(now / 1000);
+    requestAnimationFrame(frame);
+  }
+
+  window.addEventListener('resize', resize);
+  newGame();
+  resize();
+  requestAnimationFrame(frame);
+
+  // Hooks for testing and for later steps.
+  // Note: `player` and `judges` are replaced every round (resetRound), so callers
+  // must re-read Game.player / Game.judges each time instead of caching them.
+  window.Game = {
+    setDirection, start, restart, update, config, throwDuck,
+    onChange(cb) { if (typeof cb === 'function') changeListeners.push(cb); },
+    get state() { return state; },
+    get score() { return score; },
+    get lives() { return lives; },
+    get pelletsLeft() { return pelletsLeft; },
+    get player() { return player; },
+    get judges() { return judges; },
+  };
+})();
+</script>
+</body>
+</html>
